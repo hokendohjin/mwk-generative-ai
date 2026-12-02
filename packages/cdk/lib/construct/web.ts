@@ -56,6 +56,8 @@ export interface WebProps {
   readonly hostedZoneId?: string | null;
   readonly useCaseBuilderEnabled: boolean;
   readonly hiddenUseCases: HiddenUseCases;
+  // Microphone button in the chat input (voice input with Transcribe)
+  readonly voiceInputEnabled: boolean;
   readonly speechToSpeechNamespace: string;
   readonly speechToSpeechEventApiEndpoint: string;
   readonly speechToSpeechModelIds: ModelConfiguration[];
@@ -66,6 +68,7 @@ export interface WebProps {
   readonly agentCoreEnabled: boolean;
   readonly agentCoreGenericRuntime?: AgentCoreConfiguration;
   readonly agentBuilderEnabled: boolean;
+  readonly agentBuilderWebSearchEnabled: boolean;
   readonly agentCoreAgentBuilderRuntime?: AgentCoreConfiguration;
   readonly agentCoreExternalRuntimes: AgentCoreConfiguration[];
   readonly agentCoreRegion?: string;
@@ -100,7 +103,7 @@ export class Web extends Construct {
       const cspSaml = props.samlCognitoDomainName
         ? ` https://${props.samlCognitoDomainName}`
         : '';
-      const csp = `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; media-src 'self' blob: https://*.amazonaws.com; connect-src 'self' https://*.amazonaws.com https://*.amazoncognito.com wss://*.amazonaws.com:* https://*.on.aws https://raw.githubusercontent.com https://api.github.com${cspSaml}; font-src 'self' https://fonts.gstatic.com data:; object-src 'none'; frame-ancestors 'none'; frame-src 'self' https://www.youtube.com/;`;
+      const csp = `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; media-src 'self' blob: https://*.amazonaws.com; connect-src 'self' https://*.amazonaws.com https://*.amazoncognito.com wss://*.amazonaws.com:* https://*.on.aws https://raw.githubusercontent.com https://api.github.com${cspSaml}; font-src 'self' https://fonts.gstatic.com data:; object-src 'none'; frame-ancestors 'none'; frame-src 'self' https://www.youtube.com/; form-action 'self'; base-uri 'self';`;
 
       // Create Response Headers Policy for security headers
       const responseHeadersPolicy = new ResponseHeadersPolicy(
@@ -167,28 +170,26 @@ export class Web extends Construct {
         },
       };
 
-      if (
-        props.cert &&
-        props.hostName &&
-        props.domainName &&
-        props.hostedZoneId
-      ) {
+      // Without hostName (null or ''), the site is served at the zone apex
+      const customDomain =
+        props.cert && props.domainName && props.hostedZoneId
+          ? props.hostName
+            ? `${props.hostName}.${props.domainName}`
+            : props.domainName
+          : undefined;
+
+      if (customDomain) {
         cloudFrontToS3Props.cloudFrontDistributionProps.certificate =
           props.cert;
         cloudFrontToS3Props.cloudFrontDistributionProps.domainNames = [
-          `${props.hostName}.${props.domainName}`,
+          customDomain,
         ];
       }
 
       const { cloudFrontWebDistribution, s3BucketInterface } =
         new CloudFrontToS3(this, 'Web', cloudFrontToS3Props);
 
-      if (
-        props.cert &&
-        props.hostName &&
-        props.domainName &&
-        props.hostedZoneId
-      ) {
+      if (customDomain && props.domainName && props.hostedZoneId) {
         // DNS record for custom domain
         const hostedZone = HostedZone.fromHostedZoneAttributes(
           this,
@@ -200,12 +201,13 @@ export class Web extends Construct {
         );
         new ARecord(this, 'ARecord', {
           zone: hostedZone,
-          recordName: props.hostName,
+          // An undefined recordName creates the record at the zone apex
+          recordName: props.hostName || undefined,
           target: RecordTarget.fromAlias(
             new CloudFrontTarget(cloudFrontWebDistribution)
           ),
         });
-        this.webUrl = `https://${props.hostName}.${props.domainName}`;
+        this.webUrl = `https://${customDomain}`;
       } else {
         this.webUrl = `https://${cloudFrontWebDistribution.domainName}`;
       }
@@ -241,7 +243,7 @@ export class Web extends Construct {
             '.prettierrc.json',
             '*.md',
             'LICENSE',
-            'docs',
+            'docs/**/*',
             'imgs',
             'setup-env.sh',
             'site',
@@ -252,6 +254,12 @@ export class Web extends Construct {
             'packages/web/dev-dist',
             'packages/web/node_modules',
             'browser-extension',
+            // The settings page shows the release notes (SettingSystemTab.tsx).
+            // The directories are included again so that the files can be.
+            '!docs/en',
+            '!docs/ja',
+            '!docs/en/RELEASE_NOTES.md',
+            '!docs/ja/RELEASE_NOTES.md',
           ],
         },
       ],
@@ -292,6 +300,7 @@ export class Web extends Construct {
         VITE_APP_USE_CASE_BUILDER_ENABLED:
           props.useCaseBuilderEnabled.toString(),
         VITE_APP_HIDDEN_USE_CASES: JSON.stringify(props.hiddenUseCases),
+        VITE_APP_VOICE_INPUT_ENABLED: props.voiceInputEnabled.toString(),
         VITE_APP_SPEECH_TO_SPEECH_NAMESPACE: props.speechToSpeechNamespace,
         VITE_APP_SPEECH_TO_SPEECH_EVENT_API_ENDPOINT:
           props.speechToSpeechEventApiEndpoint,
@@ -307,6 +316,8 @@ export class Web extends Construct {
         ),
         VITE_APP_AGENT_CORE_AGENT_BUILDER_ENABLED:
           props.agentBuilderEnabled.toString(),
+        VITE_APP_AGENT_CORE_AGENT_BUILDER_WEB_SEARCH_ENABLED:
+          props.agentBuilderWebSearchEnabled.toString(),
         VITE_APP_AGENT_CORE_AGENT_BUILDER_RUNTIME: JSON.stringify(
           props.agentCoreAgentBuilderRuntime
         ),

@@ -27,6 +27,8 @@ import { SWRInfiniteKeyedMutator } from 'swr/infinite';
 import { getPrompter } from '../prompts';
 import { findModelByModelId } from './useModel';
 import useFileApi from './useFileApi';
+import { initialSystemContext } from './useChatPreferences';
+import { withContinueRequest } from '../utils/continueOutput';
 
 type GenerationMode = 'normal' | 'continue' | 'retry' | 'edit';
 
@@ -145,7 +147,7 @@ const useChatState = create<{
     predictStream,
     predictTitle,
   } = useChatApi();
-  const { getS3Uri } = useFileApi();
+  const { getS3Uri, isUserFileUrl } = useFileApi();
 
   const getModelId = (id: string) => {
     return get().modelIds[id] || '';
@@ -202,7 +204,7 @@ const useChatState = create<{
 
   const initChatWithSystemContext = (id: string) => {
     const prompter = getPrompter(getModelId(id));
-    const systemContext = prompter.systemContext(id);
+    const systemContext = initialSystemContext(id, prompter.systemContext(id));
 
     initChat(id, [{ role: 'system', content: systemContext }], undefined);
   };
@@ -347,8 +349,21 @@ const useChatState = create<{
                 data: s3Uri,
               },
             };
+          } else if (
+            (data.type === 'image' || data.type === 'file') &&
+            data.source.type === 's3'
+          ) {
+            // Send the S3 URL of images and documents as it is. The Lambda
+            // function reads them from S3, so the request stays small however
+            // many files the conversation has (#1334, #1348).
+            // Files saved outside the per-user layout (`users/...`, before it
+            // was introduced) cannot be read, so they are left out as before
+            // instead of failing the whole message.
+            return isUserFileUrl(data.source.data)
+              ? data
+              : { ...data, source: { ...data.source, data: '' } };
           } else {
-            // Otherwise (image and file) send base64 encoded data
+            // Otherwise send base64 encoded data
             // When predicting, the information such as "data:image/png..." is not needed, so delete it
             const base64EncodedData =
               uploadedFiles
@@ -565,20 +580,11 @@ const useChatState = create<{
         ? [chatMessages[0], ...chatMessages.slice(-2, sliceEndIndex)]
         : chatMessages.slice(0, sliceEndIndex);
 
-      // If the assistant's message ends with trailing whitespace in the case of continuing to output, the following error occurs
-      // final assistant content cannot end with trailing whitespace
-      // Assistant's message is trimmed of trailing whitespace
+      // In the case of continuing to output, ask for the rest in a user
+      // message instead of prefilling the assistant's message, which newer
+      // models reject. The output is still appended to the cut-off message.
       if (generationMode === 'continue') {
-        inputMessages = inputMessages.map((m: UnrecordedMessage, i: number) => {
-          if (i === inputMessages.length - 1) {
-            return {
-              ...m,
-              content: m.content.trimEnd(),
-            };
-          } else {
-            return m;
-          }
-        });
+        inputMessages = withContinueRequest(inputMessages);
       }
 
       // In the case of retrying, set the last assistant's message to blank
@@ -802,6 +808,24 @@ const useChatState = create<{
       });
 
       replaceMessages(id, messages);
+
+      // The server stamped updatedDate. Move the chat up in the cached history
+      // right away, then refetch: the refetch started by setPredictedTitle
+      // above was sent before the save and may still return the old date.
+      mutateListChat(
+        (pages) =>
+          pages &&
+          produce(pages, (draft) => {
+            for (const page of draft) {
+              const chat = page.data.find((c) => c.chatId === chatId);
+              if (chat) {
+                chat.updatedDate = `${Date.now()}`;
+                break;
+              }
+            }
+          }),
+        { revalidate: true }
+      );
       return true;
     } catch (e) {
       console.error(e);
@@ -1164,7 +1188,10 @@ const useChat = (id: string, chatId?: string) => {
     updateSystemContextByModel: () => {
       const modelId = getModelId(id);
       const prompter = getPrompter(modelId);
-      updateSystemContext(id, prompter.systemContext(id));
+      updateSystemContext(
+        id,
+        initialSystemContext(id, prompter.systemContext(id))
+      );
     },
     getCurrentSystemContext: () => {
       return getCurrentSystemContext(id);
