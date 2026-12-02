@@ -7,10 +7,9 @@ import { getPrompter, MeetingMinutesParams, DiagramOption } from '../prompts';
 import {
   UnrecordedMessage,
   Model,
-  Metadata,
   ToBeRecordedMessage,
+  Metadata,
 } from 'generative-ai-use-cases';
-import { v4 as uuidv4 } from 'uuid';
 import { decomposeId } from '../utils/ChatUtils';
 
 export const useMeetingMinutes = (
@@ -91,9 +90,11 @@ export const useMeetingMinutes = (
         });
 
         let fullResponse = '';
-
+        // Token usage of this generation. Saved with the minutes so that the
+        // usage statistics count meeting minutes like the chat (#1463).
+        let metadata: Metadata | undefined;
         const hasExisting = existingMinutes && existingMinutes.trim() !== '';
-        let lastMetadata: Metadata | undefined;
+
         // Only clear if no existing text (first generation)
         if (!hasExisting) {
           setGeneratedMinutes('');
@@ -118,7 +119,7 @@ export const useMeetingMinutes = (
                     }
                   }
                   if (payload.metadata) {
-                    lastMetadata = payload.metadata;
+                    metadata = payload.metadata;
                   }
                 } catch (error) {
                   // Skip invalid JSON chunks
@@ -132,43 +133,6 @@ export const useMeetingMinutes = (
         // If existing text was present, update only after completion
         if (hasExisting) {
           setGeneratedMinutes(fullResponse);
-        }
-        // Save messages and record token usage
-        try {
-          const { chat } = await createChat();
-          const toBeRecordedMessages: ToBeRecordedMessage[] = [
-            {
-              role: 'user',
-              content: transcript,
-              messageId: uuidv4(),
-              usecase: '/meeting-minutes',
-              llmType: modelId,
-            },
-            {
-              role: 'assistant',
-              content: fullResponse,
-              messageId: uuidv4(),
-              usecase: '/meeting-minutes',
-              llmType: modelId,
-              metadata: lastMetadata,
-            },
-          ];
-          await createMessages(chat.chatId, { messages: toBeRecordedMessages });
-
-          // Generate title (fire-and-forget)
-          predictTitle({
-            model: model as Model,
-            chat,
-            prompt: prompter.setTitlePrompt({
-              messages: [
-                { role: 'user', content: transcript },
-                { role: 'assistant', content: fullResponse },
-              ],
-            }),
-            id: '/title',
-          }).catch(() => {});
-        } catch (err) {
-          console.error('Failed to save messages:', err);
         }
 
         setLastProcessedTranscript(transcript);
@@ -207,6 +171,7 @@ export const useMeetingMinutes = (
               messageId: uuid(),
               usecase: '/meeting-minutes',
               llmType: modelId,
+              metadata,
             },
           ];
 

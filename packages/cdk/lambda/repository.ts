@@ -10,6 +10,7 @@ import {
   TokenUsageStats,
 } from 'generative-ai-use-cases';
 import * as crypto from 'crypto';
+import { capMessageToItemLimit } from './utils/messageSize';
 
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
@@ -19,6 +20,8 @@ import {
   DynamoDBDocumentClient,
   PutCommand,
   QueryCommand,
+  QueryCommandInput,
+  QueryCommandOutput,
   TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
@@ -50,33 +53,73 @@ export const createChat = async (_userId: string): Promise<Chat> => {
   return item;
 };
 
+/**
+ * Run a Query that relies on a FilterExpression and return the first matching item.
+ *
+ * DynamoDB reads up to 1 MB per Query page and applies FilterExpression *after* that
+ * read, so a matching item can sit on a later page even though the key condition is
+ * narrow. Without following LastEvaluatedKey the item is reported as not found.
+ */
+const queryFirstMatch = async <T>(
+  input: Omit<QueryCommandInput, 'ExclusiveStartKey'>
+): Promise<T | null> => {
+  let exclusiveStartKey: QueryCommandInput['ExclusiveStartKey'] = undefined;
+
+  do {
+    const res: QueryCommandOutput = await dynamoDbDocument.send(
+      new QueryCommand({ ...input, ExclusiveStartKey: exclusiveStartKey })
+    );
+
+    if (res.Items && res.Items.length > 0) {
+      return res.Items[0] as T;
+    }
+
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  return null;
+};
+
+/** Run a Query and return every item, following LastEvaluatedKey. */
+const queryAllItems = async <T>(
+  input: Omit<QueryCommandInput, 'ExclusiveStartKey'>
+): Promise<T[]> => {
+  const items: T[] = [];
+  let exclusiveStartKey: QueryCommandInput['ExclusiveStartKey'] = undefined;
+
+  do {
+    const res: QueryCommandOutput = await dynamoDbDocument.send(
+      new QueryCommand({ ...input, ExclusiveStartKey: exclusiveStartKey })
+    );
+    items.push(...((res.Items ?? []) as T[]));
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  return items;
+};
+
 export const findChatById = async (
   _userId: string,
   _chatId: string
 ): Promise<Chat | null> => {
   const userId = `user#${_userId}`;
   const chatId = `chat#${_chatId}`;
-  const res = await dynamoDbDocument.send(
-    new QueryCommand({
-      TableName: TABLE_NAME,
-      KeyConditionExpression: '#id = :id',
-      FilterExpression: '#chatId = :chatId',
-      ExpressionAttributeNames: {
-        '#id': 'id',
-        '#chatId': 'chatId',
-      },
-      ExpressionAttributeValues: {
-        ':id': userId,
-        ':chatId': chatId,
-      },
-    })
-  );
 
-  if (!res.Items || res.Items.length === 0) {
-    return null;
-  } else {
-    return res.Items[0] as Chat;
-  }
+  return await queryFirstMatch<Chat>({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: '#id = :id',
+    FilterExpression: '#chatId = :chatId',
+    // Read newest first: recently used chats are found on the first page.
+    ScanIndexForward: false,
+    ExpressionAttributeNames: {
+      '#id': 'id',
+      '#chatId': 'chatId',
+    },
+    ExpressionAttributeValues: {
+      ':id': userId,
+      ':chatId': chatId,
+    },
+  });
 };
 
 export const findSystemContextById = async (
@@ -85,27 +128,22 @@ export const findSystemContextById = async (
 ): Promise<SystemContext | null> => {
   const userId = `systemContext#${_userId}`;
   const systemContextId = `systemContext#${_systemContextId}`;
-  const res = await dynamoDbDocument.send(
-    new QueryCommand({
-      TableName: TABLE_NAME,
-      KeyConditionExpression: '#id = :id',
-      FilterExpression: '#systemContextId = :systemContextId',
-      ExpressionAttributeNames: {
-        '#id': 'id',
-        '#systemContextId': 'systemContextId',
-      },
-      ExpressionAttributeValues: {
-        ':id': userId,
-        ':systemContextId': systemContextId,
-      },
-    })
-  );
 
-  if (!res.Items || res.Items.length === 0) {
-    return null;
-  } else {
-    return res.Items[0] as SystemContext;
-  }
+  return await queryFirstMatch<SystemContext>({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: '#id = :id',
+    FilterExpression: '#systemContextId = :systemContextId',
+    // Read newest first: recently created items are found on the first page.
+    ScanIndexForward: false,
+    ExpressionAttributeNames: {
+      '#id': 'id',
+      '#systemContextId': 'systemContextId',
+    },
+    ExpressionAttributeValues: {
+      ':id': userId,
+      ':systemContextId': systemContextId,
+    },
+  });
 };
 
 export const listChats = async (
@@ -189,20 +227,28 @@ export const listMessages = async (
   _chatId: string
 ): Promise<RecordedMessage[]> => {
   const chatId = `chat#${_chatId}`;
-  const res = await dynamoDbDocument.send(
-    new QueryCommand({
-      TableName: TABLE_NAME,
-      KeyConditionExpression: '#id = :id',
-      ExpressionAttributeNames: {
-        '#id': 'id',
-      },
-      ExpressionAttributeValues: {
-        ':id': chatId,
-      },
-    })
-  );
+  const items: RecordedMessage[] = [];
+  let exclusiveStartKey: Record<string, unknown> | undefined;
+  // A query page stops at 1 MB, so long chats take several pages.
+  do {
+    const res = await dynamoDbDocument.send(
+      new QueryCommand({
+        TableName: TABLE_NAME,
+        KeyConditionExpression: '#id = :id',
+        ExpressionAttributeNames: {
+          '#id': 'id',
+        },
+        ExpressionAttributeValues: {
+          ':id': chatId,
+        },
+        ExclusiveStartKey: exclusiveStartKey,
+      })
+    );
+    items.push(...((res.Items ?? []) as RecordedMessage[]));
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
 
-  return res.Items as RecordedMessage[];
+  return items;
 };
 
 // Update token usage
@@ -368,9 +414,11 @@ export const batchCreateMessages = async (
   const createdDate = Date.now();
   const feedback = 'none';
 
+  // Oversized messages are shrunk to fit DynamoDB's item limit. The shrunken
+  // copy is also what is returned, so the client shows what was stored.
   const items: RecordedMessage[] = messages.map(
     (m: ToBeRecordedMessage, i: number) => {
-      return {
+      return capMessageToItemLimit({
         id: chatId,
         createdDate: m.createdDate ?? `${createdDate + i}#0`,
         messageId: m.messageId,
@@ -383,7 +431,7 @@ export const batchCreateMessages = async (
         usecase: m.usecase,
         llmType: m.llmType ?? '',
         metadata: m.metadata,
-      };
+      });
     }
   );
 
@@ -435,6 +483,29 @@ export const setChatTitle = async (
     })
   );
   return res.Attributes as Chat;
+};
+
+/**
+ * Record when a chat last received messages, so the history can be ordered by
+ * last activity. Stored as epoch milliseconds, like `createdDate`.
+ */
+export const setChatUpdatedDate = async (
+  id: string,
+  createdDate: string
+): Promise<void> => {
+  await dynamoDbDocument.send(
+    new UpdateCommand({
+      TableName: TABLE_NAME,
+      Key: {
+        id: id,
+        createdDate: createdDate,
+      },
+      UpdateExpression: 'set updatedDate = :updatedDate',
+      // Never create a stray item if the chat was deleted in the meantime.
+      ConditionExpression: 'attribute_exists(id)',
+      ExpressionAttributeValues: { ':updatedDate': `${Date.now()}` },
+    })
+  );
 };
 
 export const updateFeedback = async (
@@ -563,13 +634,47 @@ export const deleteSystemContext = async (
 
 export const createShareId = async (
   _userId: string,
-  _chatId: string
+  _chatId: string,
+  // The owner's Cognito sub: files are read through the link by it.
+  ownerSub: string
 ): Promise<{
   shareId: ShareId;
   userIdAndChatId: UserIdAndChatId;
 }> => {
   const userId = `user#${_userId}`;
   const chatId = `chat#${_chatId}`;
+
+  // A chat has at most one link: sharing it again returns the existing one,
+  // so revoking the link the user sees revokes access to the chat.
+  const existing = await findShareId(_userId, _chatId);
+  if (existing) {
+    const existingTarget = await findUserIdAndChatId(
+      existing.shareId.split('#').slice(1).join('#')
+    );
+    if (existingTarget) {
+      // A link created before ownerSub was recorded gets it now, from the
+      // owner's own request, so its files open through the link again.
+      if (existingTarget.ownerSub !== ownerSub) {
+        await dynamoDbDocument.send(
+          new UpdateCommand({
+            TableName: TABLE_NAME,
+            Key: {
+              id: existingTarget.id,
+              createdDate: existingTarget.createdDate,
+            },
+            UpdateExpression: 'set #ownerSub = :ownerSub',
+            ExpressionAttributeNames: { '#ownerSub': 'ownerSub' },
+            ExpressionAttributeValues: { ':ownerSub': ownerSub },
+          })
+        );
+      }
+      return {
+        shareId: existing,
+        userIdAndChatId: { ...existingTarget, ownerSub },
+      };
+    }
+  }
+
   const createdDate = `${Date.now()}`;
   const shareId = `share#${crypto.randomUUID()}`;
 
@@ -584,6 +689,7 @@ export const createShareId = async (
     createdDate,
     userId,
     chatId,
+    ownerSub,
   };
 
   await dynamoDbDocument.send(
@@ -661,39 +767,50 @@ export const findShareId = async (
   }
 };
 
+/**
+ * Revokes every link of the chat the share belongs to, not only `_shareId`.
+ * Older versions created a new link each time a chat was shared, and only
+ * one of them is shown to the user, so the others must go with it.
+ */
 export const deleteShareId = async (_shareId: string): Promise<void> => {
   const userIdAndChatId = await findUserIdAndChatId(_shareId);
-  const share = await findShareId(
-    // SAML authentication includes # in userId
-    // Example: user#EntraID_hogehoge.com#EXT#@hogehoge.onmicrosoft.com
-    userIdAndChatId!.userId.split('#').slice(1).join('#'),
-    userIdAndChatId!.chatId.split('#')[1]
-  );
+  if (!userIdAndChatId) return;
 
-  await dynamoDbDocument.send(
-    new TransactWriteCommand({
-      TransactItems: [
-        {
-          Delete: {
-            TableName: TABLE_NAME,
-            Key: {
-              id: share!.id,
-              createdDate: share!.createdDate,
-            },
-          },
-        },
-        {
-          Delete: {
-            TableName: TABLE_NAME,
-            Key: {
-              id: userIdAndChatId!.id,
-              createdDate: userIdAndChatId!.createdDate,
-            },
-          },
-        },
-      ],
-    })
-  );
+  const pointers = await queryAllItems<ShareId>({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: '#id = :id',
+    ExpressionAttributeNames: { '#id': 'id' },
+    ExpressionAttributeValues: {
+      ':id': `${userIdAndChatId.userId}_${userIdAndChatId.chatId}`,
+    },
+  });
+
+  const keys = new Map<string, { id: string; createdDate: string }>();
+  const addKey = (id: string, createdDate: string) =>
+    keys.set(`${id}\u0000${createdDate}`, { id, createdDate });
+
+  addKey(userIdAndChatId.id, userIdAndChatId.createdDate);
+  for (const pointer of pointers) {
+    addKey(pointer.id, pointer.createdDate);
+    // A pointer without a share id has nothing more to revoke
+    if (!pointer.shareId?.startsWith('share#')) continue;
+    const target = await findUserIdAndChatId(
+      pointer.shareId.slice('share#'.length)
+    );
+    if (target) addKey(target.id, target.createdDate);
+  }
+
+  // TransactWriteItems takes at most 100 items.
+  const allKeys = [...keys.values()];
+  for (let i = 0; i < allKeys.length; i += 100) {
+    await dynamoDbDocument.send(
+      new TransactWriteCommand({
+        TransactItems: allKeys.slice(i, i + 100).map((Key) => ({
+          Delete: { TableName: TABLE_NAME, Key },
+        })),
+      })
+    );
+  }
 };
 
 export const aggregateTokenUsage = async (
@@ -776,4 +893,27 @@ export const aggregateTokenUsage = async (
     console.error('Error aggregating token usage:', error);
     throw error;
   }
+};
+
+/** Every user's token usage record for one day (YYYY-MM-DD). */
+export const listTokenUsageForDate = async (
+  date: string
+): Promise<TokenUsageStats[]> => {
+  const items: TokenUsageStats[] = [];
+  let exclusiveStartKey: QueryCommandInput['ExclusiveStartKey'] = undefined;
+  // A query page stops at 1 MB; a busy day can take several pages.
+  do {
+    const res: QueryCommandOutput = await dynamoDbDocument.send(
+      new QueryCommand({
+        TableName: STATS_TABLE_NAME,
+        KeyConditionExpression: '#id = :id',
+        ExpressionAttributeNames: { '#id': 'id' },
+        ExpressionAttributeValues: { ':id': `stats#${date}` },
+        ExclusiveStartKey: exclusiveStartKey,
+      })
+    );
+    items.push(...((res.Items ?? []) as TokenUsageStats[]));
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+  return items;
 };

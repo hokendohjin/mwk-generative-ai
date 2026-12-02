@@ -16,12 +16,7 @@ import { Construct } from 'constructs';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Table } from 'aws-cdk-lib/aws-dynamodb';
 import { IdentityPool } from 'aws-cdk-lib/aws-cognito-identitypool';
-import {
-  AnyPrincipal,
-  Effect,
-  PolicyDocument,
-  PolicyStatement,
-} from 'aws-cdk-lib/aws-iam';
+import { Effect, PolicyStatement } from 'aws-cdk-lib/aws-iam';
 import {
   BlockPublicAccess,
   Bucket,
@@ -36,10 +31,15 @@ import {
   BEDROCK_TEXT_MODELS,
 } from '@generative-ai-use-cases/common';
 import { allowS3AccessWithSourceIpCondition } from '../utils/s3-access-policy';
-import { LAMBDA_RUNTIME_NODEJS } from '../../consts';
+import {
+  KNOWLEDGE_BASE_DATA_SOURCE_PREFIX,
+  LAMBDA_RUNTIME_NODEJS,
+} from '../../consts';
+import { warnModelEndOfLife } from '../utils/model-end-of-life';
 import {
   InterfaceVpcEndpoint,
   IVpc,
+  IVpcEndpoint,
   ISecurityGroup,
 } from 'aws-cdk-lib/aws-ec2';
 
@@ -51,6 +51,8 @@ export interface BackendApiProps {
   readonly videoBucketRegionMap: Record<string, string>;
   readonly endpointNames: ModelConfiguration[];
   readonly queryDecompositionEnabled: boolean;
+  // Vector store of the Knowledge Base; hybrid search needs OpenSearch
+  readonly ragKnowledgeBaseStorageType?: 'opensearch' | 's3vectors' | 'managed';
   readonly rerankingModelId?: string | null;
   readonly customAgents: Agent[];
   readonly crossAccountBedrockRoleArn?: string | null;
@@ -66,11 +68,14 @@ export interface BackendApiProps {
   readonly vpc?: IVpc;
   readonly securityGroups?: ISecurityGroup[];
   readonly apiGatewayVpcEndpoint?: InterfaceVpcEndpoint;
+  readonly additionalApiGatewayVpcEndpoints?: IVpcEndpoint[];
   // RAG
   readonly kendraIndexId?: string;
   readonly kendraIndexLanguage?: string;
   readonly knowledgeBaseDataSourceBucketName?: string;
   readonly dataSourceBucketName?: string;
+  // Key prefix of the Kendra S3 data source GenU created.
+  readonly dataSourcePrefix?: string;
   // Use Case Builder / Agent Builder
   readonly useCaseBuilderTable?: Table;
   readonly useCaseIdIndexName?: string;
@@ -84,7 +89,6 @@ export interface BackendApiProps {
   // IP restrictions
   readonly allowedIpV4AddressRanges?: string[];
   readonly allowedIpV6AddressRanges?: string[];
-  readonly additionalS3Buckets?: Bucket[];
   // CORS
   readonly webUrl?: string;
 }
@@ -123,6 +127,7 @@ export class Api extends Construct {
       vpc,
       securityGroups,
       apiGatewayVpcEndpoint,
+      additionalApiGatewayVpcEndpoints,
     } = props;
 
     const builtinAgentsJson = props.agents || '[]';
@@ -149,6 +154,18 @@ export class Api extends Construct {
       !BEDROCK_RERANKING_MODELS.includes(rerankingModelId)
     ) {
       throw new Error(`Unsupported Model Name: ${rerankingModelId}`);
+    }
+
+    for (const [parameter, models] of Object.entries({
+      modelIds,
+      imageGenerationModelIds,
+      videoGenerationModelIds,
+    })) {
+      warnModelEndOfLife({
+        scope: this,
+        parameter,
+        modelIds: models.map((m) => m.modelId),
+      });
     }
 
     const duplicateModelIds = new Set(
@@ -206,7 +223,9 @@ export class Api extends Construct {
       timeout: Duration.minutes(15),
       memorySize: 1024,
       bundling: {
-        ...bedrockSdkBundling,
+        // TranscribeAudio (voice input in the chat) is newer than the Lambda
+        // runtime's built-in SDK, so bundle client-transcribe as well
+        nodeModules: [...bedrockSdkModules, '@aws-sdk/client-transcribe'],
         commandHooks: {
           beforeBundling: () => [],
           beforeInstall: () => [],
@@ -231,8 +250,40 @@ export class Api extends Construct {
         TABLE_NAME: table.tableName,
         STATS_TABLE_NAME: props.statsTable.tableName,
         KNOWLEDGE_BASE_ID: knowledgeBaseId ?? '',
+        // Where cited documents may be downloaded from (GET /file/url).
+        DOCUMENT_SOURCES: JSON.stringify([
+          ...(props.knowledgeBaseDataSourceBucketName
+            ? [
+                {
+                  kind: 'knowledgeBase',
+                  bucket: props.knowledgeBaseDataSourceBucketName,
+                  prefix: KNOWLEDGE_BASE_DATA_SOURCE_PREFIX,
+                },
+              ]
+            : []),
+          // Only for a Kendra index GenU created
+          ...(props.dataSourceBucketName && props.dataSourcePrefix !== undefined
+            ? [
+                {
+                  kind: 'kendra',
+                  bucket: props.dataSourceBucketName,
+                  prefix: props.dataSourcePrefix,
+                },
+              ]
+            : []),
+        ]),
         VIDEO_BUCKET_REGION_MAP: JSON.stringify(props.videoBucketRegionMap),
         QUERY_DECOMPOSITION_ENABLED: JSON.stringify(queryDecompositionEnabled),
+        // Hybrid search is an option of OpenSearch Serverless; a managed
+        // knowledge base always searches that way and takes other settings
+        KNOWLEDGE_BASE_HYBRID_SEARCH: JSON.stringify(
+          (props.ragKnowledgeBaseStorageType ?? 'opensearch') === 'opensearch'
+        ),
+        KNOWLEDGE_BASE_MANAGED: JSON.stringify(
+          props.ragKnowledgeBaseStorageType === 'managed'
+        ),
+        // Filter operators differ by vector store (cited document downloads).
+        KNOWLEDGE_BASE_STORAGE_TYPE: props.ragKnowledgeBaseStorageType ?? '',
         RERANKING_MODEL_ID: rerankingModelId ?? '',
         // RAG Kendra
         INDEX_ID: props.kendraIndexId ?? '',
@@ -310,6 +361,8 @@ export class Api extends Construct {
           'transcribe:GetTranscriptionJob',
           'transcribe:ListTranscriptionJobs',
           'transcribe:TagResource',
+          // Voice input in the chat
+          'transcribe:TranscribeAudio',
         ],
         resources: ['*'],
       })
@@ -326,12 +379,12 @@ export class Api extends Construct {
       );
     }
 
-    // Grant Cognito permissions for Agent Builder
+    // Grant Cognito permissions for Agent Builder and the admin page (emails)
     apiHandler.role?.addToPrincipalPolicy(
       new PolicyStatement({
         effect: Effect.ALLOW,
         resources: [userPool.userPoolArn],
-        actions: ['cognito-idp:AdminGetUser'],
+        actions: ['cognito-idp:AdminGetUser', 'cognito-idp:ListUsers'],
       })
     );
 
@@ -361,7 +414,10 @@ export class Api extends Construct {
       bundling: bedrockSdkBundling,
       entry: './lambda/predictStream.ts',
       timeout: Duration.minutes(15),
-      memorySize: 256,
+      // Holds the attachments read from S3 (up to about 22 MB, as bytes and
+      // base64) while the request to the model is built. A 19.6 MB PDF used
+      // 262 MB at peak, more than the previous 256 MB
+      memorySize: 384,
       environment: {
         USER_POOL_ID: userPool.userPoolId,
         USER_POOL_CLIENT_ID: userPoolClient.userPoolClientId,
@@ -382,6 +438,10 @@ export class Api extends Construct {
           : {}),
         QUERY_DECOMPOSITION_ENABLED: JSON.stringify(queryDecompositionEnabled),
         RERANKING_MODEL_ID: rerankingModelId ?? '',
+        // The RAG chat answers through agentic retrieval on a managed one
+        KNOWLEDGE_BASE_MANAGED: JSON.stringify(
+          props.ragKnowledgeBaseStorageType === 'managed'
+        ),
       },
       vpc,
       securityGroups,
@@ -518,6 +578,13 @@ export class Api extends Construct {
     }
     fileBucket.grantWrite(copyVideoJob);
     table.grantWriteData(copyVideoJob);
+    // The API handler (GET /video/generate) starts the copy job once Bedrock
+    // finishes generating a video.
+    apiHandler.addEnvironment(
+      'COPY_VIDEO_JOB_FUNCTION_ARN',
+      copyVideoJob.functionArn
+    );
+    copyVideoJob.grantInvoke(apiHandler);
 
     const optimizePromptFunction = new NodejsFunction(
       this,
@@ -556,20 +623,6 @@ export class Api extends Construct {
           ipv6: props.allowedIpV6AddressRanges || [],
         }
       );
-      // Additional buckets permissions
-      if (props.additionalS3Buckets) {
-        props.additionalS3Buckets.forEach((bucket) => {
-          allowS3AccessWithSourceIpCondition(
-            bucket.bucketName,
-            apiHandler.role!,
-            'read',
-            {
-              ipv4: props.allowedIpV4AddressRanges || [],
-              ipv6: props.allowedIpV6AddressRanges || [],
-            }
-          );
-        });
-      }
     }
 
     if (endpointNames.length > 0) {
@@ -598,7 +651,8 @@ export class Api extends Construct {
       );
     }
 
-    // Allow downloading files from Knowledge Base data source bucket
+    // Allow downloading source documents (and reading their metadata files)
+    // from the Knowledge Base data source, limited to its inclusion prefix.
     if (props.knowledgeBaseDataSourceBucketName && apiHandler.role) {
       allowS3AccessWithSourceIpCondition(
         props.knowledgeBaseDataSourceBucketName,
@@ -607,7 +661,21 @@ export class Api extends Construct {
         {
           ipv4: props.allowedIpV4AddressRanges || [],
           ipv6: props.allowedIpV6AddressRanges || [],
-        }
+        },
+        KNOWLEDGE_BASE_DATA_SOURCE_PREFIX
+      );
+      // The function reads `<key>.metadata.json` itself to evaluate retrieval
+      // filters. That request comes from the function, not from the user's
+      // network, so it cannot carry the source IP condition. Sidecars are
+      // never signed for users.
+      apiHandler.role.addToPrincipalPolicy(
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ['s3:GetObject'],
+          resources: [
+            `arn:aws:s3:::${props.knowledgeBaseDataSourceBucketName}/${KNOWLEDGE_BASE_DATA_SOURCE_PREFIX}*.metadata.json`,
+          ],
+        })
       );
     }
 
@@ -695,26 +763,14 @@ export class Api extends Construct {
             vpcEndpoints: [apiGatewayVpcEndpoint!],
           }
         : undefined,
-      policy: vpc
-        ? new PolicyDocument({
-            statements: [apiGatewayVpcEndpoint!].map(
-              (e: InterfaceVpcEndpoint) => {
-                return new PolicyStatement({
-                  effect: Effect.ALLOW,
-                  principals: [new AnyPrincipal()],
-                  actions: ['execute-api:Invoke'],
-                  resources: ['execute-api:/*'],
-                  conditions: {
-                    StringEquals: {
-                      'aws:SourceVpce': e.vpcEndpointId,
-                    },
-                  },
-                });
-              }
-            ),
-          })
-        : undefined,
     });
+
+    if (vpc) {
+      api.grantInvokeFromVpcEndpointsOnly([
+        apiGatewayVpcEndpoint!,
+        ...(additionalApiGatewayVpcEndpoints ?? []),
+      ]);
+    }
 
     const errorHeaders = {
       'Access-Control-Allow-Origin': "'*'",
@@ -808,6 +864,9 @@ export class Api extends Construct {
     const fileUrl = file.addResource('url');
     fileUrl.addMethod('POST');
     fileUrl.addMethod('GET');
+    // A key has slashes, so it is passed as `?key=`.
+    file.addMethod('DELETE');
+    // No longer routed; kept so the existing resource is not removed.
     file.addResource('{fileName}').addMethod('DELETE');
 
     api.root.addResource('token-usage').addMethod('GET');
@@ -847,6 +906,7 @@ export class Api extends Construct {
     transcribe.addResource('start').addMethod('POST');
     transcribe.addResource('url').addMethod('POST');
     transcribe.addResource('result').addResource('{jobName}').addMethod('GET');
+    transcribe.addResource('audio').addMethod('POST');
 
     // --- Routes from SpeechToSpeech Construct (v5) ---
     api.root.addResource('speech-to-speech').addMethod('POST');
@@ -859,7 +919,7 @@ export class Api extends Construct {
 
     // Force a new API Gateway deployment.
     // Bump this version when route configuration changes.
-    const API_DEPLOYMENT_VERSION = 'v2';
+    const API_DEPLOYMENT_VERSION = 'v3';
     const deployment = new Deployment(this, 'ApiDeployment', { api });
     deployment.addToLogicalId(API_DEPLOYMENT_VERSION);
 
