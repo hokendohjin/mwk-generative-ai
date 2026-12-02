@@ -28,7 +28,10 @@ import FileCard from './FileCard';
 import FeedbackForm from './FeedbackForm';
 import Textarea from './Textarea';
 import useFiles from '../hooks/useFiles';
+import { FileScope } from '../hooks/useFileApi';
+import useFileScope, { FileScopeContext } from '../hooks/useFileScope';
 import { useTranslation } from 'react-i18next';
+import { formatRelativeTime, parseMessageDate } from '../utils/messageDate';
 
 type Props = BaseProps & {
   idx?: number;
@@ -44,11 +47,29 @@ type Props = BaseProps & {
   onCommitEdit?: (modifiedPrompt: string) => void;
 };
 
-const ChatMessage: React.FC<Props> = (props) => {
-  const { t } = useTranslation();
+const ChatMessageContent: React.FC<Props> = (props) => {
+  const { t, i18n } = useTranslation();
   const chatContent = useMemo(() => {
     return props.chatContent;
   }, [props]);
+
+  // When the message was sent, relative ("3 hours ago") with the full date and
+  // time on hover, in the UI language. Hidden until the message is saved.
+  const sentAt = useMemo(() => {
+    const date = parseMessageDate(props.chatContent?.createdDate);
+    if (!date) return undefined;
+    return {
+      relative: formatRelativeTime(date, new Date(), i18n.resolvedLanguage),
+      full: new Intl.DateTimeFormat(i18n.resolvedLanguage, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }).format(date),
+      iso: date.toISOString(),
+    };
+  }, [props.chatContent?.createdDate, i18n.resolvedLanguage]);
 
   const { pathname } = useLocation();
   const { sendFeedback } = useChat(pathname);
@@ -59,6 +80,7 @@ const ChatMessage: React.FC<Props> = (props) => {
   const [editingPrompt, setEditingPrompt] = useState('');
   const [isOpenTrace, setIsOpenTrace] = useState(false);
   const { getFileDownloadSignedUrl } = useFiles(pathname);
+  const fileScope = useFileScope();
 
   const { setTypingTextInput, typingTextOutput } = useTyping(
     chatContent?.role === 'assistant' && props.loading
@@ -79,7 +101,11 @@ const ChatMessage: React.FC<Props> = (props) => {
       Promise.all(
         chatContent.extraData.map(async (file) => {
           if (file.source.type === 's3') {
-            return await getFileDownloadSignedUrl(file.source.data, true);
+            return await getFileDownloadSignedUrl(
+              file.source.data,
+              true,
+              fileScope
+            );
           } else {
             return file.source.data;
           }
@@ -89,7 +115,7 @@ const ChatMessage: React.FC<Props> = (props) => {
       setSignedUrls([]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatContent]);
+  }, [chatContent, fileScope]);
 
   const disabled = useMemo(() => {
     return isSendingFeedback || !props.chatContent?.id;
@@ -191,7 +217,9 @@ const ChatMessage: React.FC<Props> = (props) => {
                       )}
                     </div>
                   </summary>
-                  <Markdown prefix={`${props.idx}-trace`}>
+                  <Markdown
+                    prefix={`${props.idx}-trace`}
+                    generating={props.loading}>
                     {chatContent.trace}
                   </Markdown>
                 </details>
@@ -202,7 +230,8 @@ const ChatMessage: React.FC<Props> = (props) => {
                   chatContent?.traceInlineMessage && (
                     <Markdown
                       className="mt-2"
-                      prefix={`${props.idx}-last-trace`}>
+                      prefix={`${props.idx}-last-trace`}
+                      generating>
                       {chatContent.traceInlineMessage}
                     </Markdown>
                   )}
@@ -249,7 +278,12 @@ const ChatMessage: React.FC<Props> = (props) => {
               </>
             )}
             {chatContent?.role === 'assistant' && (
-              <Markdown prefix={`${props.idx}`}>
+              <Markdown
+                prefix={`${props.idx}`}
+                generating={
+                  props.loading ||
+                  typingTextOutput !== (chatContent?.content ?? '')
+                }>
                 {typingTextOutput +
                   `${
                     props.loading && (chatContent?.content ?? '') !== ''
@@ -296,85 +330,95 @@ const ChatMessage: React.FC<Props> = (props) => {
           </div>
         </div>
 
-        <div className="mt-1 flex items-start justify-end pr-8 lg:pr-14 print:hidden">
-          {chatContent?.role === 'system' && !props.hideSaveSystemContext && (
-            <ButtonIcon
-              className="text-gray-400"
-              onClick={() => {
-                props.setSaveSystemContext?.(chatContent?.content || '');
-                props.setShowSystemContextModal?.(true);
-              }}>
-              <PiFloppyDisk />
-            </ButtonIcon>
+        <div className="mt-1 flex items-start justify-end pr-8 lg:pr-14">
+          {sentAt && chatContent?.role !== 'system' && (
+            <time
+              dateTime={sentAt.iso}
+              title={sentAt.full}
+              className="mr-1 self-center text-xs text-gray-400">
+              {sentAt.relative}
+            </time>
           )}
-          {chatContent?.role === 'user' && props.editable && (
-            <>
-              {editing ? (
-                <>
-                  <ButtonIcon
-                    onClick={() => {
-                      setEditing(false);
-                    }}>
-                    <PiX className="text-red-500" />
-                  </ButtonIcon>
-                  <ButtonIcon
-                    onClick={() => {
-                      if (props.onCommitEdit) {
-                        setEditing(false);
-                        props.onCommitEdit(editingPrompt);
-                      }
-                    }}>
-                    <PiCheck className="text-green-500" />
-                  </ButtonIcon>
-                </>
-              ) : (
-                <ButtonIcon
-                  onClick={() => {
-                    setEditingPrompt(chatContent?.content ?? '');
-                    setEditing(true);
-                  }}>
-                  <PiNotePencil className="text-gray-400" />
-                </ButtonIcon>
-              )}
-            </>
-          )}
-          {chatContent?.role === 'assistant' &&
-            !props.loading &&
-            !props.hideFeedback && (
+          <div className="flex items-start print:hidden">
+            {chatContent?.role === 'system' && !props.hideSaveSystemContext && (
+              <ButtonIcon
+                className="text-gray-400"
+                onClick={() => {
+                  props.setSaveSystemContext?.(chatContent?.content || '');
+                  props.setShowSystemContextModal?.(true);
+                }}>
+                <PiFloppyDisk />
+              </ButtonIcon>
+            )}
+            {chatContent?.role === 'user' && props.editable && (
               <>
-                {props.allowRetry && (
-                  <ButtonIcon
-                    className="mr-0.5 text-gray-400"
-                    onClick={() => props.retryGeneration?.()}>
-                    <PiArrowClockwise />
-                  </ButtonIcon>
-                )}
-                <ButtonCopy
-                  className="mr-0.5 text-gray-400"
-                  text={chatContent?.content || ''}
-                />
-                {chatContent && (
+                {editing ? (
                   <>
-                    <ButtonFeedback
-                      className="mx-0.5"
-                      feedback="good"
-                      message={chatContent}
-                      disabled={disabled}
+                    <ButtonIcon
                       onClick={() => {
-                        handleFeedbackClick('good');
-                      }}
-                    />
-                    <ButtonFeedback
-                      className="ml-0.5"
-                      feedback="bad"
-                      message={chatContent}
-                      disabled={disabled}
-                      onClick={() => handleFeedbackClick('bad')}
-                    />
+                        setEditing(false);
+                      }}>
+                      <PiX className="text-red-500" />
+                    </ButtonIcon>
+                    <ButtonIcon
+                      onClick={() => {
+                        if (props.onCommitEdit) {
+                          setEditing(false);
+                          props.onCommitEdit(editingPrompt);
+                        }
+                      }}>
+                      <PiCheck className="text-green-500" />
+                    </ButtonIcon>
                   </>
+                ) : (
+                  <ButtonIcon
+                    onClick={() => {
+                      setEditingPrompt(chatContent?.content ?? '');
+                      setEditing(true);
+                    }}>
+                    <PiNotePencil className="text-gray-400" />
+                  </ButtonIcon>
                 )}
               </>
             )}
+            {chatContent?.role === 'assistant' &&
+              !props.loading &&
+              !props.hideFeedback && (
+                <>
+                  {props.allowRetry && (
+                    <ButtonIcon
+                      className="mr-0.5 text-gray-400"
+                      onClick={() => props.retryGeneration?.()}>
+                      <PiArrowClockwise />
+                    </ButtonIcon>
+                  )}
+                  <ButtonCopy
+                    className="mr-0.5 text-gray-400"
+                    text={chatContent?.content || ''}
+                  />
+                  {chatContent && (
+                    <>
+                      <ButtonFeedback
+                        className="mx-0.5"
+                        feedback="good"
+                        message={chatContent}
+                        disabled={disabled}
+                        onClick={() => {
+                          handleFeedbackClick('good');
+                        }}
+                      />
+                      <ButtonFeedback
+                        className="ml-0.5"
+                        feedback="bad"
+                        message={chatContent}
+                        disabled={disabled}
+                        onClick={() => handleFeedbackClick('bad')}
+                      />
+                    </>
+                  )}
+                </>
+              )}
+          </div>
         </div>
         <div>
           {showFeedbackForm && (
@@ -391,6 +435,21 @@ const ChatMessage: React.FC<Props> = (props) => {
         </div>
       </div>
     </div>
+  );
+};
+
+/** Files in a shared chat are signed through the share. */
+const ChatMessage: React.FC<Props> = (props) => {
+  const { pathname } = useLocation();
+  const fileScope = useMemo<FileScope | undefined>(() => {
+    const shareId = /^\/share\/([^/]+)/.exec(pathname)?.[1];
+    return shareId ? { shareId } : undefined;
+  }, [pathname]);
+
+  return (
+    <FileScopeContext.Provider value={fileScope}>
+      <ChatMessageContent {...props} />
+    </FileScopeContext.Provider>
   );
 };
 
